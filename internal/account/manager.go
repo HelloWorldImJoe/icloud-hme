@@ -20,28 +20,37 @@ import (
 
 // Account 描述一个 iCloud 账号。
 type Account struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	RealEmail    string            `json:"real_email"`
-	ICloudEmail  string            `json:"icloud_email"`
-	Cookies      map[string]string `json:"cookies"`
-	Host         string            `json:"host"`
-	Proxy        string            `json:"proxy,omitempty"` // HTTP/SOCKS5 代理
-	AppPassword  string            `json:"app_password,omitempty"`
-	Status       string            `json:"status"` // active / error
-	AliasTotal   int               `json:"alias_total"`
-	AliasActive  int               `json:"alias_active"`
-	LastValidated string           `json:"last_validated"`
-	LastError    string            `json:"last_error,omitempty"`
-	CreatedAt    string            `json:"created_at"`
+	ID            string               `json:"id"`
+	Name          string               `json:"name"`
+	RealEmail     string               `json:"real_email"`
+	ICloudEmail   string               `json:"icloud_email"`
+	Cookies       map[string]string    `json:"cookies"`
+	Host          string               `json:"host"`
+	Proxy         string               `json:"proxy,omitempty"` // HTTP/SOCKS5 代理
+	AppPassword   string               `json:"app_password,omitempty"`
+	Status        string               `json:"status"` // active / error
+	AliasTotal    int                  `json:"alias_total"`
+	AliasActive   int                  `json:"alias_active"`
+	AliasMeta     map[string]AliasMeta `json:"alias_meta,omitempty"` // key: alias email
+	LastValidated string               `json:"last_validated"`
+	LastError     string               `json:"last_error,omitempty"`
+	CreatedAt     string               `json:"created_at"`
+}
+
+// AliasMeta 是本地持久化的别名标记和备注。
+type AliasMeta struct {
+	Used      bool   `json:"used"`
+	IsPlus    bool   `json:"is_plus"`
+	Note      string `json:"note"`
+	UpdatedAt string `json:"updated_at"`
 }
 
 // Manager 管理多个 iCloud 账号,线程安全。
 type Manager struct {
-	mu        sync.Mutex
-	accounts  map[string]*Account
-	dataDir   string
-	dataFile  string
+	mu       sync.Mutex
+	accounts map[string]*Account
+	dataDir  string
+	dataFile string
 }
 
 // NewManager 创建管理器。dataDir 用于存放 accounts.json。
@@ -90,7 +99,7 @@ func (m *Manager) load() error {
 
 func (m *Manager) save() error {
 	wrapper := struct {
-		Accounts map[string]*Account `json:"accounts"`
+		Accounts  map[string]*Account `json:"accounts"`
 		UpdatedAt string              `json:"updated_at"`
 	}{
 		Accounts:  m.accounts,
@@ -148,6 +157,184 @@ func ParseCookieInput(raw string) (map[string]string, error) {
 		return nil, fmt.Errorf("无法解析 Cookie 输入,请提供 Header String 或 JSON 格式")
 	}
 	return cookies, nil
+}
+
+// SyncCookieOptions 描述从 chatgpt-auto-register 同步 iCloud Cookie 的输入。
+type SyncCookieOptions struct {
+	SourceRoot    string `json:"source_root"`
+	CookiesPath   string `json:"cookies_path"`
+	ConfigPath    string `json:"config_path"`
+	AccountID     string `json:"account_id"`
+	Name          string `json:"name"`
+	NoAppPassword bool   `json:"no_app_password"`
+}
+
+// SyncCookieResult 是 Cookie 同步结果。不会返回 Cookie/App Password 等敏感值。
+type SyncCookieResult struct {
+	AccountID      string `json:"account_id"`
+	CookiesCount   int    `json:"cookies_count"`
+	DataFile       string `json:"data_file"`
+	Host           string `json:"host"`
+	HasICloudEmail bool   `json:"has_icloud_email"`
+	HasAppPassword bool   `json:"has_app_password"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+const DefaultChatGPTAutoRegisterRoot = "/Users/joe/Documents/Work/Github/chatgpt-auto-register"
+const DefaultSyncedAccountID = "acc_chatgpt_auto_register"
+
+// SyncFromChatGPTAutoRegister 从 chatgpt-auto-register 的 icloud_cookies.json/config.json
+// 同步 Cookie 到本服务的 data/accounts.json。它兼容浏览器导出的 Cookie 对象数组，
+// 也兼容简单的 {name:value} JSON 对象。
+func (m *Manager) SyncFromChatGPTAutoRegister(opts SyncCookieOptions) (*SyncCookieResult, error) {
+	sourceRoot := strings.TrimSpace(opts.SourceRoot)
+	if sourceRoot == "" {
+		sourceRoot = DefaultChatGPTAutoRegisterRoot
+	}
+	cookiesPath := strings.TrimSpace(opts.CookiesPath)
+	if cookiesPath == "" {
+		cookiesPath = filepath.Join(sourceRoot, "icloud_cookies.json")
+	}
+	configPath := strings.TrimSpace(opts.ConfigPath)
+	if configPath == "" {
+		configPath = filepath.Join(sourceRoot, "config.json")
+	}
+	accountID := strings.TrimSpace(opts.AccountID)
+	if accountID == "" {
+		accountID = DefaultSyncedAccountID
+	}
+	name := strings.TrimSpace(opts.Name)
+	if name == "" {
+		name = "chatgpt-auto-register iCloud"
+	}
+
+	rawCookies, err := os.ReadFile(cookiesPath)
+	if err != nil {
+		return nil, fmt.Errorf("读取 cookies 失败: %w", err)
+	}
+	var cookieValue any
+	if err := json.Unmarshal(rawCookies, &cookieValue); err != nil {
+		return nil, fmt.Errorf("解析 cookies JSON 失败: %w", err)
+	}
+	cookies, err := cookieMapFromJSON(cookieValue)
+	if err != nil {
+		return nil, err
+	}
+	if len(cookies) == 0 {
+		return nil, fmt.Errorf("未解析到 iCloud cookies")
+	}
+
+	var cfg map[string]any
+	if rawCfg, err := os.ReadFile(configPath); err == nil {
+		_ = json.Unmarshal(rawCfg, &cfg)
+	}
+	icloudCfg, _ := cfg["icloud"].(map[string]any)
+	userEmail := cfgString(icloudCfg, "user")
+	host := normalizeICloudHost(cfgString(icloudCfg, "host"))
+	cfgAppPassword := cfgString(icloudCfg, "pass")
+
+	now := time.Now().Format(time.RFC3339)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing := m.accounts[accountID]
+	if existing == nil {
+		existing = &Account{ID: accountID, CreatedAt: now}
+	}
+	appPassword := existing.AppPassword
+	if !opts.NoAppPassword && cfgAppPassword != "" {
+		appPassword = cfgAppPassword
+	}
+	realEmail := existing.RealEmail
+	icloudEmail := existing.ICloudEmail
+	if isICloudDomain(userEmail) {
+		icloudEmail = userEmail
+	} else if userEmail != "" {
+		realEmail = userEmail
+	}
+
+	acc := &Account{
+		ID:            accountID,
+		Name:          firstNonEmpty(existing.Name, name),
+		RealEmail:     realEmail,
+		ICloudEmail:   icloudEmail,
+		Cookies:       cookies,
+		Host:          host,
+		Proxy:         existing.Proxy,
+		AppPassword:   appPassword,
+		Status:        "active",
+		AliasTotal:    existing.AliasTotal,
+		AliasActive:   existing.AliasActive,
+		AliasMeta:     existing.AliasMeta,
+		LastValidated: existing.LastValidated,
+		LastError:     "",
+		CreatedAt:     firstNonEmpty(existing.CreatedAt, now),
+	}
+	m.accounts[accountID] = acc
+	if err := m.save(); err != nil {
+		return nil, err
+	}
+	return &SyncCookieResult{
+		AccountID:      accountID,
+		CookiesCount:   len(cookies),
+		DataFile:       m.dataFile,
+		Host:           host,
+		HasICloudEmail: icloudEmail != "",
+		HasAppPassword: appPassword != "",
+		UpdatedAt:      now,
+	}, nil
+}
+
+func cookieMapFromJSON(value any) (map[string]string, error) {
+	out := make(map[string]string)
+	switch v := value.(type) {
+	case []any:
+		for _, item := range v {
+			obj, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			name := strings.TrimSpace(fmt.Sprint(obj["name"]))
+			val, ok := obj["value"]
+			if name != "" && ok && val != nil {
+				out[name] = fmt.Sprint(val)
+			}
+		}
+	case map[string]any:
+		if nested, ok := v["cookies"]; ok {
+			return cookieMapFromJSON(nested)
+		}
+		for k, val := range v {
+			if k == "" || val == nil {
+				continue
+			}
+			if obj, ok := val.(map[string]any); ok {
+				if cookieVal, ok := obj["value"]; ok && cookieVal != nil {
+					out[k] = fmt.Sprint(cookieVal)
+				}
+				continue
+			}
+			out[k] = fmt.Sprint(val)
+		}
+	default:
+		return nil, fmt.Errorf("cookies JSON 必须是对象或数组")
+	}
+	return out, nil
+}
+
+func cfgString(m map[string]any, key string) string {
+	if m == nil || m[key] == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(m[key]))
+}
+
+func normalizeICloudHost(host string) string {
+	h := strings.TrimSpace(strings.ToLower(host))
+	if strings.Contains(h, "icloud.com.cn") {
+		return "icloud.com.cn"
+	}
+	return "icloud.com"
 }
 
 // AddAccount 添加一个账号。cookieInput 可为空,后续可通过 /login 获取。
@@ -248,9 +435,62 @@ func (m *Manager) ListAccounts() []*Account {
 	for _, acc := range m.accounts {
 		cp := *acc
 		cp.Cookies = nil
+		cp.AppPassword = ""
+		cp.AliasMeta = nil
 		out = append(out, &cp)
 	}
 	return out
+}
+
+// ApplyAliasMeta 给 iCloud 返回的别名列表叠加本地“已用/备注”信息。
+func (m *Manager) ApplyAliasMeta(id string, aliases []hme.Alias) []hme.Alias {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	acc, ok := m.accounts[id]
+	if !ok || len(acc.AliasMeta) == 0 {
+		return aliases
+	}
+	for i := range aliases {
+		if meta, ok := acc.AliasMeta[normalizeAliasEmail(aliases[i].Email)]; ok {
+			aliases[i].Used = meta.Used
+			aliases[i].IsPlus = meta.IsPlus
+			aliases[i].Note = meta.Note
+		}
+	}
+	return aliases
+}
+
+// UpdateAliasMeta 持久化指定别名的已用标识和备注。
+func (m *Manager) UpdateAliasMeta(id, email string, used, isPlus bool, note string) (*AliasMeta, error) {
+	email = normalizeAliasEmail(email)
+	if email == "" || !strings.Contains(email, "@") {
+		return nil, fmt.Errorf("邮箱地址无效")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	acc, ok := m.accounts[id]
+	if !ok {
+		return nil, fmt.Errorf("账号不存在: %s", id)
+	}
+	if acc.AliasMeta == nil {
+		acc.AliasMeta = make(map[string]AliasMeta)
+	}
+	meta := AliasMeta{
+		Used:      used,
+		IsPlus:    isPlus,
+		Note:      strings.TrimSpace(note),
+		UpdatedAt: time.Now().Format(time.RFC3339),
+	}
+	acc.AliasMeta[email] = meta
+	if err := m.save(); err != nil {
+		return nil, err
+	}
+	return &meta, nil
+}
+
+func normalizeAliasEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
 }
 
 // HMEClient 为指定账号创建一个新的 HME 客户端。

@@ -1,8 +1,9 @@
 // Package server 提供 HTTP API,基于 Gin。
 //
 // 两个核心接口:
-//   POST /api/create  — 在指定账号下创建一个 Hide My Email 别名
-//   GET  /api/inbox   — 读取指定账号(或指定别名)收到的邮件
+//
+//	POST /api/create  — 在指定账号下创建一个 Hide My Email 别名
+//	GET  /api/inbox   — 读取指定账号(或指定别名)收到的邮件
 //
 // 辅助接口(用于多账号管理):账号增删查、别名列表、设置 App 密码。
 package server
@@ -44,6 +45,9 @@ func (s *Server) Run(addr string) error {
 func (s *Server) Handler() http.Handler { return s.r }
 
 func (s *Server) register() {
+	s.r.GET("/", s.webIndex)
+	s.r.GET("/ui", s.webIndex)
+
 	api := s.r.Group("/api")
 	{
 		// ===== 账号管理 =====
@@ -62,11 +66,14 @@ func (s *Server) register() {
 
 		// ===== 别名管理 =====
 		api.GET("/aliases", s.listAliases)
+		api.PUT("/aliases/meta", s.updateAliasMeta)
 		api.POST("/aliases/:id/deactivate", s.deactivateAlias)
 		api.POST("/aliases/:id/reactivate", s.reactivateAlias)
 		api.DELETE("/aliases/:id", s.deleteAlias)
 
 		// ===== 系统 =====
+		api.GET("/status", s.serviceStatus)
+		api.POST("/sync-cookies", s.syncCookies)
 		api.POST("/reload", s.reloadConfig)
 	}
 }
@@ -227,10 +234,10 @@ func (s *Server) listAccounts(c *gin.Context) {
 }
 
 type addAccountReq struct {
-	Name     string `json:"name" binding:"required"`
-	Cookies  string `json:"cookies"` // 可选,后续可通过 /login 获取
-	Host     string `json:"host"`
-	Proxy    string `json:"proxy"` // HTTP/SOCKS5 代理
+	Name    string `json:"name" binding:"required"`
+	Cookies string `json:"cookies"` // 可选,后续可通过 /login 获取
+	Host    string `json:"host"`
+	Proxy   string `json:"proxy"` // HTTP/SOCKS5 代理
 }
 
 func (s *Server) addAccount(c *gin.Context) {
@@ -353,11 +360,38 @@ func (s *Server) listAliases(c *gin.Context) {
 		}
 		return
 	}
+	aliases = s.mgr.ApplyAliasMeta(accountID, aliases)
 	ok(c, gin.H{
 		"account_id": accountID,
 		"count":      len(aliases),
 		"aliases":    aliases,
 	})
+}
+
+type aliasMetaReq struct {
+	AccountID string `json:"account_id"`
+	Email     string `json:"email"`
+	Used      bool   `json:"used"`
+	IsPlus    bool   `json:"is_plus"`
+	Note      string `json:"note"`
+}
+
+func (s *Server) updateAliasMeta(c *gin.Context) {
+	var req aliasMetaReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		fail(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.AccountID) == "" || strings.TrimSpace(req.Email) == "" {
+		fail(c, http.StatusBadRequest, "参数错误: account_id, email 必填")
+		return
+	}
+	meta, err := s.mgr.UpdateAliasMeta(req.AccountID, req.Email, req.Used, req.IsPlus, req.Note)
+	if err != nil {
+		fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	ok(c, gin.H{"account_id": req.AccountID, "email": req.Email, "meta": meta})
 }
 
 type aliasActionReq struct {

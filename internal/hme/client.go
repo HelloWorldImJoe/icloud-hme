@@ -55,6 +55,9 @@ type Alias struct {
 	Email       string `json:"email"`
 	AnonymousID string `json:"anonymousId"`
 	Label       string `json:"label"`
+	Note        string `json:"note"`
+	Used        bool   `json:"used"`
+	IsPlus      bool   `json:"is_plus"`
 	Active      bool   `json:"active"`
 	CreatedAt   string `json:"createdAt,omitempty"`
 }
@@ -315,13 +318,13 @@ func (c *Client) request(method, rawURL string, body any, timeout time.Duration,
 			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
 			// 401/403 说明 Cookie 失效,不重试直接返回。
 			if resp.StatusCode == 401 || resp.StatusCode == 403 {
-				return "", lastErr
+				return string(text), lastErr
 			}
 			if attempt < maxAttempts {
 				c.sleepRetry(attempt)
 				continue
 			}
-			return "", lastErr
+			return string(text), lastErr
 		}
 
 		return string(text), nil
@@ -340,36 +343,14 @@ func (c *Client) sleepRetry(attempt int) {
 	time.Sleep(retryDelays[idx])
 }
 
-// ValidateSession 校验 iCloud 会话,解析 HME 服务端点和账号身份。
-//
-// 必须在调用 ListAliases / Generate / Reserve / Delete 之前完成。
-// 失败通常意味着 Cookie 过期或未订阅 iCloud+。
-func (c *Client) ValidateSession() error {
-	c.log("校验 iCloud 会话...")
-	c.log("使用的 Cookie 数量: %d", len(c.Cookies))
-	if len(c.Cookies) > 0 {
-		for k := range c.Cookies {
-			c.log("Cookie: %s", k)
-		}
-	}
-
-	body, err := c.request("POST", c.SetupURL()+"/validate", nil, 20*time.Second, MaxRetries)
-	if err != nil {
-		c.log("校验失败: %v", err)
-		return err
-	}
+func (c *Client) applyValidateResponse(body string) bool {
 	if !gjson.Valid(body) {
-		return fmt.Errorf("invalid JSON response")
+		return false
 	}
 	data := gjson.Parse(body)
 	serviceURL := data.Get("webservices.premiummailsettings.url").String()
 	if serviceURL == "" {
-		return fmt.Errorf(
-			"iCloud 会话校验失败 — 可能原因:\n" +
-				"  1. 未开通 iCloud+ 订阅 (Hide My Email 需要 iCloud+)\n" +
-				"  2. Cookie 已过期,请在 Chrome 重新登录 icloud.com\n" +
-				"  3. 网络问题",
-		)
+		return false
 	}
 	c.serviceURL = strings.TrimRight(serviceURL, "/")
 	// 剥离 :443 端口——tls-client cookie jar 按无端口 host 存储 cookie,带端口会丢失 cookie → 401
@@ -389,6 +370,7 @@ func (c *Client) ValidateSession() error {
 			})
 		}
 		c.httpc.GetCookies(u) // 触发 cookie jar 初始化
+		_ = httpCookies
 		// 注意：需要手动设置 cookie，但 tls-client 的 CookieJar 不支持直接设置
 		// 我们需要在请求时手动添加 Cookie 头
 	}
@@ -411,7 +393,47 @@ func (c *Client) ValidateSession() error {
 		}
 	}
 	c.accountInfo = info
-	c.log("会话有效 → %s", nonEmpty(info.AppleID, "未知账号"))
+	return true
+}
+
+// ValidateSession 校验 iCloud 会话,解析 HME 服务端点和账号身份。
+//
+// 必须在调用 ListAliases / Generate / Reserve / Delete 之前完成。
+// 失败通常意味着 Cookie 过期或未订阅 iCloud+。
+func (c *Client) ValidateSession() error {
+	c.log("校验 iCloud 会话...")
+	c.log("使用的 Cookie 数量: %d", len(c.Cookies))
+	if len(c.Cookies) > 0 {
+		for k := range c.Cookies {
+			c.log("Cookie: %s", k)
+		}
+	}
+
+	body, err := c.request("POST", c.SetupURL()+"/validate", nil, 20*time.Second, MaxRetries)
+	if err != nil {
+		if c.applyValidateResponse(body) {
+			c.log("validate 返回错误状态,但已解析 HME 服务端点: %s", c.serviceURL)
+			return nil
+		}
+		c.log("校验失败: %v", err)
+		return err
+	}
+	if !c.applyValidateResponse(body) {
+		if !gjson.Valid(body) {
+			return fmt.Errorf("invalid JSON response")
+		}
+		return fmt.Errorf(
+			"iCloud 会话校验失败 — 可能原因:\n" +
+				"  1. 未开通 iCloud+ 订阅 (Hide My Email 需要 iCloud+)\n" +
+				"  2. Cookie 已过期,请在 Chrome 重新登录 icloud.com\n" +
+				"  3. 网络问题",
+		)
+	}
+	appleID := ""
+	if c.accountInfo != nil {
+		appleID = c.accountInfo.AppleID
+	}
+	c.log("会话有效 → %s", nonEmpty(appleID, "未知账号"))
 	return nil
 }
 
@@ -655,6 +677,7 @@ func parseAliasList(body string) []Alias {
 			Email:       email,
 			AnonymousID: firstNonEmpty(item.Get("anonymousId").String(), item.Get("id").String()),
 			Label:       firstNonEmpty(item.Get("label").String(), meta.Get("label").String()),
+			Note:        firstNonEmpty(item.Get("note").String(), meta.Get("note").String()),
 			Active:      active,
 			CreatedAt:   firstNonEmpty(item.Get("createTimestamp").String(), item.Get("createdAt").String()),
 		})

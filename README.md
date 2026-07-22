@@ -271,6 +271,9 @@ GET /api/aliases?account_id=acc_1
       {
         "email": "xyz123@icloud.com",
         "label": "注册某网站",
+        "used": false,
+        "is_plus": false,
+        "note": "",
         "created_at": "2024-01-15T10:30:00Z"
       }
     ]

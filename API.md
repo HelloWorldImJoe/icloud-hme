@@ -323,6 +323,9 @@ GET /api/aliases?account_id=acc_1
         "email": "xyz123@icloud.com",
         "anonymousId": "abc123",
         "label": "注册某网站",
+        "used": false,
+        "is_plus": false,
+        "note": "",
         "active": true,
         "createdAt": "2024-01-15T10:30:00Z"
       }
@@ -338,12 +341,51 @@ GET /api/aliases?account_id=acc_1
 - `email` — HME 邮箱地址
 - `anonymousId` — 别名唯一标识（用于停用/激活/删除）
 - `label` — 用户定义的标签
+- `used` — 本地持久化的已用/未用标识
+- `is_plus` — 本地持久化的是否 Plus 标识
+- `note` — 本地持久化的可编辑备注
 - `active` — 是否激活
 - `createdAt` — 创建时间
 
 ---
 
-### 9. 停用别名
+### 9. 更新别名本地标记
+
+```http
+PUT /api/aliases/meta
+Content-Type: application/json
+
+{
+  "account_id": "acc_1",
+  "email": "xyz123@icloud.com",
+  "used": true,
+  "is_plus": true,
+  "note": "已用: 2026-07-21, Plus: 2026-07-21"
+}
+```
+
+**响应:**
+```json
+{
+  "success": true,
+  "data": {
+    "account_id": "acc_1",
+    "email": "xyz123@icloud.com",
+    "meta": {
+      "used": true,
+      "is_plus": true,
+      "note": "已用: 2026-07-21, Plus: 2026-07-21",
+      "updated_at": "2026-07-21T13:30:00+08:00"
+    }
+  }
+}
+```
+
+**说明:** `used`、`is_plus` 和 `note` 保存在 `data/accounts.json` 的 `alias_meta` 字段中。
+
+---
+
+### 10. 停用别名
 
 ```http
 POST /api/aliases/:id/deactivate
@@ -373,7 +415,7 @@ Content-Type: application/json
 
 ---
 
-### 10. 激活别名
+### 11. 激活别名
 
 ```http
 POST /api/aliases/:id/reactivate
@@ -403,7 +445,7 @@ Content-Type: application/json
 
 ---
 
-### 11. 删除别名
+### 12. 删除别名
 
 ```http
 DELETE /api/aliases/:id
